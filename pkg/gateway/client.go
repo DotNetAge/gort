@@ -24,7 +24,6 @@ type Client struct {
 	send      chan []byte
 	done      chan struct{}
 	once      sync.Once
-	sendMu    sync.Mutex
 	respMu    sync.RWMutex
 	pending   map[any]chan *Response // ID → response channel
 	running   bool
@@ -166,12 +165,13 @@ func (c *Client) Call(ctx context.Context, method string, params any) (json.RawM
 		Params:  paramsBytes,
 	}
 
-	c.sendMu.Lock()
-	if err := c.conn.WriteJSON(req); err != nil {
-		c.sendMu.Unlock()
+	data, err := json.Marshal(req)
+	if err != nil {
+		return nil, fmt.Errorf("marshal request failed: %w", err)
+	}
+	if err := c.writeFrame(data); err != nil {
 		return nil, fmt.Errorf("send failed: %w", err)
 	}
-	c.sendMu.Unlock()
 
 	slog.Debug("call", "method", method, "id", id)
 
@@ -204,17 +204,36 @@ func (c *Client) Notify(method string, params any) error {
 		Method:  method,
 		Params:  paramsBytes,
 	}
-
-	c.sendMu.Lock()
-	err = c.conn.WriteJSON(notif)
-	c.sendMu.Unlock()
-
+	frame, err := json.Marshal(notif)
 	if err != nil {
+		return fmt.Errorf("marshal notification failed: %w", err)
+	}
+
+	// 所有出站帧统一经 writeLoop 单写协程写出。此前直接 c.conn.WriteJSON 有两处硬伤：
+	//  1. 与 writeLoop 并发写同一连接（gorilla 明确禁止，可能撕裂帧或 panic）；
+	//  2. writeLoop 为 ping 设置了 10s 写截止时间且未清除，直写路径沿用这个过期
+	//     截止时间，会在心跳后的窗口里稳定报 "i/o timeout"，导致用户消息发不出去。
+	if err := c.writeFrame(frame); err != nil {
 		return fmt.Errorf("notify failed: %w", err)
 	}
 
 	slog.Debug("notify", "method", method)
 	return nil
+}
+
+// writeFrame 把一帧交给唯一的写协程。帧之间以换行分隔，服务端按行切分解析。
+func (c *Client) writeFrame(data []byte) error {
+	if data == nil {
+		return nil
+	}
+	select {
+	case c.send <- data:
+		return nil
+	case <-c.done:
+		return fmt.Errorf("connection closed")
+	case <-time.After(5 * time.Second):
+		return fmt.Errorf("write queue full")
+	}
 }
 
 // On registers a handler for server-initiated notifications.
